@@ -1,8 +1,9 @@
 // Variables used by Scriptable.
 // icon-color: teal; icon-glyph: calendar-alt;
-// 班務工作台 iPhone 小工具 v1.4.3 — 逾期待辦、整週課程設定與更新狀態。無時鐘；今日課表顯示開會。
+// 班務工作台 iPhone 小工具 v1.4.6 — 逾期待辦、整週課程設定與更新狀態。無時鐘；今日課表顯示開會，大型版顯示上週聯絡簿、明日課表與交件倒數，待辦 0 件時隱藏待辦區。
 const SETTINGS = {
   source: 'b0e5aa2d-06d1-4c0a-9e80-e38afba94ab8',
+  recordsSource: 'fdab2dd6-6d9f-4369-9869-d228a1da5ab9',
   site: 'https://chinese-weekly-scores.ppgr2q5hhs.chatgpt.site',
   key: 'classroom-widget-notion-v1',
   version: '2025-09-03',
@@ -60,9 +61,39 @@ function weekCourses(rows,day=localDay()){
   }
   return result;
 }
+function addDays(day,n){return new Date(Date.parse(day+'T12:00:00Z')+n*86400000).toISOString().slice(0,10);}
 function retainedRows(rows,now){
-  const day=localDay(now),week=weekDays(day);
-  return rows.filter(r=>r.type==='課程'?week.some(d=>onDay(r,d)):['工作提醒','交件期限'].includes(r.type)?!r.done&&!!r.date?.start&&dateDay(r.date.start)<=day:onDay(r,day));
+  const day=localDay(now),week=weekDays(day),tomorrow=addDays(day,1),horizon=addDays(day,14);
+  return rows.filter(r=>{
+    if(!r.date?.start)return false;
+    if(r.type==='課程')return week.some(d=>onDay(r,d))||onDay(r,tomorrow);
+    if(r.type==='交件期限')return !r.done&&dateDay(r.date.start)<=horizon;
+    if(r.type==='工作提醒')return !r.done&&dateDay(r.date.start)<=day;
+    return onDay(r,day)||onDay(r,tomorrow);
+  });
+}
+function sortedClasses(rows,day){
+  return rows.filter(r=>['課程','開會'].includes(r.type)&&onDay(r,day)).sort((a,b)=>{
+    const ta=timed(a.date.start)?Date.parse(a.date.start):Infinity;
+    const tb=timed(b.date.start)?Date.parse(b.date.start):Infinity;
+    return (ta-tb)||a.title.localeCompare(b.title,'zh-Hant');
+  });
+}
+function tomorrowModel(rows,now=new Date()){
+  const day=addDays(localDay(now),1);
+  return {day,classes:sortedClasses(rows,day),notices:rows.filter(r=>['休假','請假／出國'].includes(r.type)&&onDay(r,day))};
+}
+function deadlineCountdown(rows,now=new Date(),limit=2){
+  const day=localDay(now),horizon=addDays(day,14);
+  return rows.filter(r=>r.type==='交件期限'&&!r.done&&r.date?.start&&dateDay(taskDue(r))<=horizon)
+    .sort((a,b)=>String(taskDue(a)).localeCompare(String(taskDue(b)))||a.title.localeCompare(b.title,'zh-Hant'))
+    .slice(0,limit)
+    .map(row=>{
+      const dueDay=dateDay(taskDue(row));
+      const diff=Math.round((Date.parse(dueDay+'T12:00:00Z')-Date.parse(day+'T12:00:00Z'))/86400000);
+      const label=diff<0?'逾期 '+(-diff)+' 天':diff===0?(overdue(row,now)?'今天到期（已逾期）':'今天到期'):diff===1?'明天到期':'剩 '+diff+' 天';
+      return {row,dueDay,diff,label};
+    });
 }
 function freshness(data,now=new Date()){
   const age=+now-Date.parse(data.fetchedAt);
@@ -157,6 +188,35 @@ function weatherPlace(p){
   return [...new Set([p?.locality||p?.administrativeArea,p?.subLocality].filter(v=>typeof v==='string'&&v.trim()))].join('')||'目前位置';
 }
 
+
+// v1.4.4：上週聯絡簿。課程標題對照聯絡簿「班級」選項；國三數理輔週五是考試日，不顯示。
+function recordClassName(title) {
+  const name = String(title || '').split('｜')[0].trim();
+  const map = {'國三英文-V':'國三英文 V','國二英文-V':'國二英文 V','國三國文-奇':'國三國文','國三社會-安':'國三社會'};
+  if (name === '國三數理輔-郁' || name === '國三數理輔') return null;
+  return map[name] || name;
+}
+function normalizeRecord(page) {
+  const p = page.properties || {};
+  return {
+    className: p['班級']?.select?.name || '',
+    date: p['日期']?.date?.start ? dateDay(p['日期'].date.start) : '',
+    progress: textProperty(p['進度']), homework: textProperty(p['作業']), exam: textProperty(p['下週考試']),
+  };
+}
+function latestRecords(records, classes, day) {
+  const out = [];
+  for (const row of classes) {
+    if (row.type !== '課程') continue;
+    const name = recordClassName(row.title);
+    if (!name) continue;
+    const rec = (records || []).filter(r => r.className === name && r.date && r.date < day)
+      .sort((a,b) => b.date.localeCompare(a.date))[0] || null;
+    out.push({title: row.title, className: name, record: rec});
+  }
+  return out;
+}
+
 // CORE-END
 
 async function fetchRows(token, now = new Date()) {
@@ -185,15 +245,31 @@ async function fetchRows(token, now = new Date()) {
   throw new Error('資料量超過讀取上限，未顯示不完整課表');
 }
 
+
+async function fetchRecords(token, now = new Date()) {
+  // 聯絡簿讀不到不影響課表；舊啟動器沒有 recordsSource 時直接略過。
+  if (!SETTINGS.recordsSource) return [];
+  const req = new Request('https://api.notion.com/v1/data_sources/' + SETTINGS.recordsSource + '/query');
+  req.method = 'POST'; req.timeoutInterval = 8;
+  req.headers = {'Authorization':'Bearer '+token, 'Notion-Version':SETTINGS.version, 'Content-Type':'application/json'};
+  req.onRedirect = () => null;
+  req.body = JSON.stringify({page_size:50,
+    filter:{property:'日期',date:{before:localDay(now)}},
+    sorts:[{property:'日期',direction:'descending'}]});
+  const data = await req.loadJSON();
+  if (req.response?.statusCode !== 200 || !Array.isArray(data.results)) throw new Error('聯絡簿讀取失敗');
+  return data.results.map(normalizeRecord).filter(r => r.className && r.date);
+}
+
 const fm = FileManager.local();
 const cachePath = fm.joinPath(fm.cacheDirectory(), 'classroom-widget-v1.json');
 const timesPath = fm.joinPath(fm.documentsDirectory(),'classroom-widget-times-v1.json');
 function readTimes(){try{return validTimes(JSON.parse(fm.readString(timesPath)));}catch{return {};}}
 function clearCache() { if (fm.fileExists(cachePath)) fm.remove(cachePath); }
 function readCache() {
-  try { const x = JSON.parse(fm.readString(cachePath)); return x.source === SETTINGS.source && Array.isArray(x.rows) && Number.isFinite(Date.parse(x.fetchedAt)) ? x : null; } catch { return null; }
+  try { const x = JSON.parse(fm.readString(cachePath)); return x.source === SETTINGS.source && Array.isArray(x.rows) && Number.isFinite(Date.parse(x.fetchedAt)) ? {...x, records: Array.isArray(x.records) ? x.records : []} : null; } catch { return null; }
 }
-function writeCache(rows) { const x = {source:SETTINGS.source, fetchedAt:new Date().toISOString(), rows}; try {fm.writeString(cachePath, JSON.stringify(x));} catch {} return x; }
+function writeCache(rows, records) { const x = {source:SETTINGS.source, fetchedAt:new Date().toISOString(), rows, records: records || []}; try {fm.writeString(cachePath, JSON.stringify(x));} catch {} return x; }
 
 
 const weatherPath=fm.joinPath(fm.cacheDirectory(),'classroom-widget-weather-v1.json');
@@ -332,17 +408,48 @@ function render(data, error, family,weather) {
   }
   if(shown.hidden)label(w,'另有 '+shown.hidden+' 項 · 點開看完整課表',9,C.muted);
   if(large){
-    w.addSpacer(5); const rule=w.addStack();rule.backgroundColor=new Color(C.line);rule.size=new Size(0,1);w.addSpacer(5);
-    const late=model.tasks.filter(r=>overdue(r,now)).length;
-    const th=w.addStack();label(th,'今日待辦',14,C.ink,true);th.addSpacer();label(th,late?'逾期 '+late+' · 共 '+model.tasks.length:model.tasks.length+' 件',10,late?C.warn:C.muted);w.addSpacer(6);
-    if(!model.tasks.length) label(w,'今天的待辦已清空',12,C.muted);
-    for(const row of model.tasks.slice(0,2)) {const late=overdue(row,now);label(w,'○  '+(late?'[逾期 '+dateDay(taskDue(row)).slice(5)+'] ':row.type==='交件期限'?'[期限] ':'')+row.title,11,late?C.warn:C.ink,false,1);w.addSpacer(3);}
-    if(model.tasks.length>2)label(w,'另有 '+(model.tasks.length-2)+' 件 · 點開查看',9,C.muted);
+    if(model.tasks.length){
+      w.addSpacer(5); const rule=w.addStack();rule.backgroundColor=new Color(C.line);rule.size=new Size(0,1);w.addSpacer(5);
+      const late=model.tasks.filter(r=>overdue(r,now)).length;
+      const th=w.addStack();label(th,'今日待辦',14,C.ink,true);th.addSpacer();label(th,late?'逾期 '+late+' · 共 '+model.tasks.length:model.tasks.length+' 件',10,late?C.warn:C.muted);w.addSpacer(6);
+      for(const row of model.tasks.slice(0,2)) {const late=overdue(row,now);label(w,'○  '+(late?'[逾期 '+dateDay(taskDue(row)).slice(5)+'] ':row.type==='交件期限'?'[期限] ':'')+row.title,11,late?C.warn:C.ink,false,1);w.addSpacer(3);}
+      if(model.tasks.length>2)label(w,'另有 '+(model.tasks.length-2)+' 件 · 點開查看',9,C.muted);
+    }
+    const recs = SETTINGS.recordsSource ? latestRecords(data.records || [], model.classes, model.day) : [];
+    if (recs.length) {
+      w.addSpacer(5); const rule2=w.addStack();rule2.backgroundColor=new Color(C.line);rule2.size=new Size(0,1);w.addSpacer(5);
+      label(w,'上週聯絡簿',14,C.ink,true);w.addSpacer(4);
+      for (const item of recs.slice(0,3)) {
+        if (!item.record) { label(w,item.className+' · 上次紀錄缺失',10,C.warn,false,1); w.addSpacer(3); continue; }
+        const r = item.record;
+        label(w,item.className+' · 上次 '+r.date.slice(5).replace('-','/'),11,C.accent,true,1);
+        if (r.progress) label(w,'進：'+r.progress,10,C.ink,false,2);
+        if (r.homework) label(w,'作：'+r.homework,10,C.ink,false,2);
+        if (r.exam) label(w,'試：'+r.exam,10,C.ink,false,2);
+        w.addSpacer(4);
+      }
+      if (recs.length > 3) label(w,'另有 '+(recs.length-3)+' 班聯絡簿 · 點開查看',9,C.muted);
+    }
+    const tm=tomorrowModel(applyTimes(data.rows,readTimes(),addDays(model.day,1)),now);
+    w.addSpacer(5); const rule3=w.addStack();rule3.backgroundColor=new Color(C.line);rule3.size=new Size(0,1);w.addSpacer(5);
+    const tmWeekday=new Date(tm.day+'T12:00:00+08:00').getUTCDay();
+    const tmh=w.addStack();label(tmh,'明日課表',14,C.ink,true);tmh.addSpacer();label(tmh,tm.day.slice(5).replace('-','/')+' 週'+'日一二三四五六'[tmWeekday],10,C.muted);w.addSpacer(4);
+    if(tm.classes.length)label(w,tm.classes.map(r=>(timed(r.date.start)?localTime(r.date.start)+' ':'')+r.title).join(' · '),11,C.ink,false,2);
+    else label(w,tm.notices.length?tm.notices.map(r=>r.title).join('、'):'明日無課',11,C.muted,false,1);
+    const deadlines=deadlineCountdown(data.rows,now,2);
+    if(deadlines.length){
+      w.addSpacer(5); const rule4=w.addStack();rule4.backgroundColor=new Color(C.line);rule4.size=new Size(0,1);w.addSpacer(5);
+      label(w,'交件倒數',14,C.ink,true);w.addSpacer(4);
+      for(const item of deadlines){
+        const urgent=item.diff<=1;
+        label(w,item.dueDay.slice(5).replace('-','/')+'  '+item.row.title+' · '+item.label,11,urgent?C.warn:C.ink,urgent,1);w.addSpacer(3);
+      }
+    }
   }
   if(model.notices.length && !small) {w.addSpacer(3);label(w,'提醒：'+model.notices.map(r=>r.title).join('、'),9,C.warn,false,1);}
   w.addSpacer();
   const old=freshness(data,now);
-  label(w,(old?'資料可能過期 · ':error?'離線快取 · ':'更新 ')+localTime(data.fetchedAt)+' · v'+(SETTINGS.widgetVersion||'1.4.3'),9,old||error?C.warn:C.muted);
+  label(w,(old?'資料可能過期 · ':error?'離線快取 · ':'更新 ')+localTime(data.fetchedAt)+' · v'+(SETTINGS.widgetVersion||'1.4.6'),9,old||error?C.warn:C.muted);
   return w;
 }
 
@@ -351,7 +458,7 @@ async function main() {
   if(!config.runsInWidget){
     if(!Keychain.contains(SETTINGS.key)){if(!await setup())return;}
     else {
-      const a=new Alert();a.title='班務工作台 v'+(SETTINGS.widgetVersion||'1.4.3');const cached=readCache();a.message='資料更新：約每 15 分鐘向 iOS 請求；系統可能延後。'+(cached?'\n最後成功讀取：'+localDay(cached.fetchedAt)+' '+localTime(cached.fetchedAt)+(freshness(cached)?'（資料可能過期）':''):'\n尚無成功讀取紀錄。');
+      const a=new Alert();a.title='班務工作台 v'+(SETTINGS.widgetVersion||'1.4.6');const cached=readCache();a.message='資料更新：約每 15 分鐘向 iOS 請求；系統可能延後。'+(cached?'\n最後成功讀取：'+localDay(cached.fetchedAt)+' '+localTime(cached.fetchedAt)+(freshness(cached)?'（資料可能過期）':''):'\n尚無成功讀取紀錄。');
       a.addAction('大型：時鐘＋月曆＋課表＋待辦');a.addAction('中型：今日課表');a.addAction('重新設定連線');a.addDestructiveAction('移除連線與快取');a.addAction('設定每週上課時間');a.addAction('啟用定位天氣／重新整理');a.addCancelAction('取消');
       const choice=await a.presentSheet();if(choice<0)return;
       if(choice===3){Keychain.remove(SETTINGS.key);clearCache();await message('已移除','主畫面小工具下次更新時會提示重新設定。');return;}
@@ -366,7 +473,7 @@ async function main() {
   else {
     const weatherPromise=fetchWeather();
     let data,error;
-    try { data=writeCache(await fetchRows(Keychain.get(SETTINGS.key))); }
+    try { const token=Keychain.get(SETTINGS.key); const rows=await fetchRows(token); let records=[]; try{records=await fetchRecords(token);}catch{} data=writeCache(rows,records); }
     catch(e) {error=e; if(e.auth) clearCache();else data=readCache();}
     const weather=await weatherPromise;
     // 舊日資料不冒充今日課表；同日網路失敗可顯示離線快取。
